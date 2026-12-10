@@ -24,6 +24,11 @@ for (const el of document.querySelectorAll(".error")) el.onclick = () => {
   el.hidden = true;
 };
 
+try {
+  const rt = typeof browser !== "undefined" ? browser : chrome;
+  $("ver").textContent = "v" + rt.runtime.getManifest().version;
+} catch {}
+
 const CHUNK = 272;
 
 function observeStage(stage, onFit) {
