@@ -2,11 +2,11 @@
 
 # QRsend
 
-**Simple Firefox extension for sending text and files between devices with QR codes.**
+**Simple tool for sending text and files between devices with QR codes.**
 
 Nothing leaves your screen except light.
 
-[Firefox (coming soon)](https://www.mozilla.org/firefox/) 
+[Use in browser](https://aezakmi404.github.io/qrsend/) · [Firefox (coming soon)](https://www.mozilla.org/firefox/)
 
 [Privacy](#privacy)
 
@@ -23,11 +23,19 @@ Nothing leaves your screen except light.
 
 both devices run QRsend. frames are binary packets, not plain text, so a generic QR scanner will not show the content.
 
-## Build
+## Build extension
 
 ```sh
 sh scripts/build-xpi.sh
 ```
+
+## Run web locally
+
+```sh
+python3 -m http.server
+```
+
+open `http://localhost:8000`.
 
 ## Privacy
 
