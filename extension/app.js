@@ -1,0 +1,1502 @@
+import * as P from "./protocol.js";
+
+import * as E from "./e2ee.js";
+
+const $ = id => document.getElementById(id);
+
+const fmtSize = n => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : n < 1073741824 ? `${(n / 1048576).toFixed(1)} MB` : `${(n / 1073741824).toFixed(2)} GB`;
+
+const fmtTime = s => s < 90 ? `${Math.ceil(s)} s` : s < 5400 ? `${Math.round(s / 60)} min` : `${(s / 3600).toFixed(1)} h`;
+
+const setText = (el, text, cls = "") => {
+  el.textContent = text;
+  el.className = "status" + (cls ? " " + cls : "");
+};
+
+const showErr = (el, msg) => {
+  el.textContent = msg || "";
+  el.hidden = !msg;
+};
+
+for (const el of document.querySelectorAll(".error")) el.onclick = () => {
+  el.hidden = true;
+};
+
+const CHUNK = 250;
+
+function observeStage(stage, onFit) {
+  const fit = () => {
+    const w = stage.clientWidth, h = stage.clientHeight;
+    if (!w || !h) return;
+    stage.style.setProperty("--side", Math.floor(Math.min(w, h, innerWidth >= 900 && innerHeight >= 560 ? 640 : 440)) + "px");
+    if (onFit) onFit();
+  };
+  new ResizeObserver(fit).observe(stage);
+}
+
+const stageSide = stage => parseFloat(stage.style.getPropertyValue("--side")) || 240;
+
+function confirmTap(btn, needsConfirm, run) {
+  const label = btn.querySelector("span");
+  const disarm = () => {
+    clearTimeout(btn._t);
+    btn.classList.remove("armed");
+    label.textContent = btn.dataset.label;
+  };
+  btn.onclick = () => {
+    if (btn.classList.contains("armed") || !needsConfirm()) {
+      disarm();
+      run();
+      return;
+    }
+    btn.classList.add("armed");
+    label.textContent = "Erase?";
+    clearTimeout(btn._t);
+    btn._t = setTimeout(disarm, 3e3);
+  };
+  return disarm;
+}
+
+const ZOOM_PRESETS = [ 1, 2, 3, 5 ], DIGITAL_ZOOM_MAX = 5;
+
+function makeScanner({video: video, box: box, zoomBox: zoomBox, isActive: isActive, onBytes: onBytes, onError: onError, onChange: onChange}) {
+  const sc = {
+    stream: null,
+    running: false,
+    starting: false,
+    timer: null,
+    gen: 0,
+    z: 1,
+    zmax: DIGITAL_ZOOM_MAX,
+    hw: null
+  };
+  const work = document.createElement("canvas");
+  const ctx = work.getContext("2d", {
+    willReadFrequently: true
+  });
+  const chips = ZOOM_PRESETS.map(v => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = v + "×";
+    b.onclick = () => setZoom(v);
+    zoomBox.appendChild(b);
+    return [ v, b ];
+  });
+  const zval = document.createElement("span");
+  zval.className = "zval";
+  zoomBox.appendChild(zval);
+  function setZoom(z) {
+    z = Math.min(sc.zmax, Math.max(1, z));
+    sc.z = z;
+    if (sc.hw) {
+      video.style.transform = "";
+      sc.hw.tr.applyConstraints({
+        advanced: [ {
+          zoom: Math.min(sc.hw.max, Math.max(sc.hw.min, z))
+        } ]
+      }).catch(() => {});
+    } else video.style.transform = z > 1 ? `scale(${z})` : "";
+    for (const [v, b] of chips) {
+      b.hidden = v > sc.zmax;
+      b.classList.toggle("on", Math.abs(v - z) < .05);
+    }
+    zval.textContent = z.toFixed(1) + "×";
+    zval.hidden = chips.some(([v, b]) => b.classList.contains("on"));
+  }
+  async function controls() {
+    const tr = sc.stream && sc.stream.getVideoTracks()[0];
+    sc.hw = null;
+    sc.zmax = DIGITAL_ZOOM_MAX;
+    if (tr) {
+      try {
+        await tr.applyConstraints({
+          advanced: [ {
+            focusMode: "continuous"
+          } ]
+        });
+      } catch {}
+      try {
+        const caps = tr.getCapabilities ? tr.getCapabilities() : {};
+        if (caps.zoom && caps.zoom.max > caps.zoom.min) {
+          await tr.applyConstraints({
+            advanced: [ {
+              zoom: Math.max(caps.zoom.min, 1)
+            } ]
+          });
+          if (typeof tr.getSettings().zoom === "number") {
+            sc.hw = {
+              tr: tr,
+              min: caps.zoom.min,
+              max: caps.zoom.max
+            };
+            sc.zmax = Math.min(8, caps.zoom.max);
+          }
+        }
+      } catch {
+        sc.hw = null;
+        sc.zmax = DIGITAL_ZOOM_MAX;
+      }
+    }
+    setZoom(sc.z);
+    zoomBox.hidden = false;
+  }
+  const pts = new Map;
+  let d0 = 0, z0 = 1;
+  const dist = () => {
+    const [a, b] = [ ...pts.values() ];
+    return Math.hypot(a[0] - b[0], a[1] - b[1]);
+  };
+  box.addEventListener("pointerdown", e => {
+    if (!sc.running || e.target.closest(".zoombar, .banner")) return;
+    pts.set(e.pointerId, [ e.clientX, e.clientY ]);
+    try {
+      box.setPointerCapture(e.pointerId);
+    } catch {}
+    if (pts.size === 2) {
+      d0 = dist();
+      z0 = sc.z;
+    }
+  });
+  box.addEventListener("pointermove", e => {
+    if (!pts.has(e.pointerId)) return;
+    pts.set(e.pointerId, [ e.clientX, e.clientY ]);
+    if (pts.size === 2 && d0 > 0) setZoom(z0 * dist() / d0);
+  });
+  const pointerUp = e => {
+    pts.delete(e.pointerId);
+    d0 = pts.size === 2 ? dist() : 0;
+    z0 = sc.z;
+  };
+  box.addEventListener("pointerup", pointerUp);
+  box.addEventListener("pointercancel", pointerUp);
+  box.addEventListener("wheel", e => {
+    if (!sc.running) return;
+    e.preventDefault();
+    setZoom(sc.z * (e.deltaY < 0 ? 1.12 : 1 / 1.12));
+  }, {
+    passive: false
+  });
+  function loop() {
+    if (!sc.running) return;
+    const t0 = performance.now();
+    try {
+      if (video.readyState >= 2 && video.videoWidth) {
+        const vw = video.videoWidth, vh = video.videoHeight;
+        let sx = 0, sy = 0, sw = vw, sh = vh;
+        if (!sc.hw && sc.z > 1) {
+          sw = sh = Math.min(vw, vh) / sc.z;
+          sx = (vw - sw) / 2;
+          sy = (vh - sh) / 2;
+        }
+        const k = Math.min(1, 1280 / Math.max(sw, sh));
+        const w = Math.round(sw * k), h = Math.round(sh * k);
+        if (work.width !== w || work.height !== h) {
+          work.width = w;
+          work.height = h;
+        }
+        ctx.drawImage(video, sx, sy, sw, sh, 0, 0, w, h);
+        const img = ctx.getImageData(0, 0, w, h);
+        const code = jsQR(img.data, w, h, {
+          inversionAttempts: "dontInvert"
+        });
+        if (code && code.binaryData && code.binaryData.length) onBytes(Uint8Array.from(code.binaryData), code.data);
+      }
+    } catch (e) {}
+    sc.timer = setTimeout(loop, Math.max(5, 40 - (performance.now() - t0)));
+  }
+  sc.start = async () => {
+    if (sc.running || sc.starting) return;
+    sc.starting = true;
+    const gen = ++sc.gen;
+    try {
+      onError("");
+      if (!navigator.mediaDevices?.getUserMedia) return onError("Camera is not available.");
+      let stream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: {
+              ideal: "environment"
+            },
+            width: {
+              ideal: 1920
+            },
+            height: {
+              ideal: 1080
+            }
+          },
+          audio: false
+        });
+      } catch {
+        return onError("Camera access denied.");
+      }
+      if (gen !== sc.gen || !isActive()) {
+        for (const t of stream.getTracks()) t.stop();
+        return;
+      }
+      sc.stream = stream;
+      video.srcObject = stream;
+      try {
+        await video.play();
+      } catch {}
+      await controls();
+      sc.running = true;
+      box.classList.add("on");
+      onChange();
+      loop();
+    } finally {
+      sc.starting = false;
+    }
+  };
+  sc.stop = () => {
+    sc.gen++;
+    zoomBox.hidden = true;
+    sc.hw = null;
+    video.style.transform = "";
+    box.classList.remove("on", "locked");
+    sc.running = false;
+    clearTimeout(sc.timer);
+    if (sc.stream) {
+      for (const t of sc.stream.getTracks()) t.stop();
+      sc.stream = null;
+    }
+    video.srcObject = null;
+    onChange();
+  };
+  return sc;
+}
+
+let cur = "home";
+
+function show(name, push = true) {
+  const prev = cur;
+  for (const s of document.querySelectorAll(".screen")) s.classList.toggle("active", s.id === "screen-" + name);
+  closeAdv();
+  disarmBack();
+  if (prev === "send" && name !== "send") wipeSend();
+  if (prev === "recv" && name !== "recv") {
+    R.cam.stop();
+    recvLeave();
+    renderRecv(true);
+  }
+  if (push && name !== cur && name !== "home") history.pushState({
+    s: name
+  }, "");
+  cur = name;
+  if (name === "send" && S.session) requestAnimationFrame(renderSlot);
+}
+
+let backT = null;
+
+function disarmBack() {
+  clearTimeout(backT);
+  backT = null;
+  for (const id of [ "send-back", "recv-back" ]) $(id).classList.remove("armed");
+}
+
+function navBack() {
+  if (cur === "home") return;
+  if (cur === "send" && S.step === "key") {
+    cancelKeyStep();
+    return;
+  }
+  if (!backT) {
+    $(cur === "send" ? "send-back" : "recv-back").classList.add("armed");
+    backT = setTimeout(disarmBack, 3e3);
+    return;
+  }
+  disarmBack();
+  goHome();
+}
+
+function goHome() {
+  if (history.state && history.state.s && history.state.s !== "home") history.back(); else show("home", false);
+}
+
+history.replaceState({
+  s: "home"
+}, "");
+
+function route(st) {
+  const name = st && st.s || "home";
+  show(name, false);
+  if (name === "send") {
+    setSendStep(!S.session ? "compose" : "player");
+    requestAnimationFrame(renderSlot);
+  }
+}
+
+window.addEventListener("popstate", e => route(e.state));
+
+$("go-send").onclick = () => {
+  show("send");
+  setSendStep(S.session ? "player" : "compose");
+};
+
+$("go-recv").onclick = () => show("recv");
+
+$("send-back").onclick = navBack;
+
+$("recv-back").onclick = navBack;
+
+let advFor = null;
+
+function openAdv(which) {
+  advFor = which;
+  $("e2ee").checked = which === "send" ? S.e2ee : R.e2ee;
+  $("adv-send-opts").hidden = which !== "send";
+  markChunk();
+  document.body.classList.add("adv-open");
+  $("adv").hidden = false;
+  $("adv-scrim").hidden = false;
+  $("e2ee").focus();
+}
+
+function closeAdv() {
+  advFor = null;
+  document.body.classList.remove("adv-open");
+  $("adv").hidden = true;
+  $("adv-scrim").hidden = true;
+}
+
+function markAdvButtons() {
+  for (const [id, on] of [ [ "adv-send", S.e2ee ], [ "adv-recv", R.e2ee ] ]) {
+    const b = $(id);
+    b.classList.toggle("on", on);
+    b.querySelector("use").setAttribute("href", on ? "#i-lock" : "#i-sliders");
+    b.title = on ? "Advanced · E2EE" : "Advanced";
+  }
+}
+
+$("adv-send").onclick = () => openAdv("send");
+
+$("adv-recv").onclick = () => openAdv("recv");
+
+$("adv-close").onclick = closeAdv;
+
+function markChunk() {
+  for (const b of $("opt-chunk").children) b.setAttribute("aria-checked", String(+b.dataset.v === S.chunk));
+}
+
+$("opt-chunk").onclick = e => {
+  const b = e.target.closest("button[data-v]");
+  if (!b) return;
+  S.chunk = +b.dataset.v;
+  markChunk();
+  saveSettings();
+  if (S.file) setFile(S.file);
+};
+
+$("adv-scrim").onclick = closeAdv;
+
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape" && !$("adv").hidden) closeAdv();
+});
+
+$("e2ee").onchange = async e => {
+  const on = e.target.checked, which = advFor;
+  closeAdv();
+  if (which === "send") sendSetE2ee(on); else if (which === "recv") await recvSetE2ee(on);
+};
+
+let qrCache = {
+  key: null,
+  qr: null
+};
+
+const verCache = new Map;
+
+function qrVersion(len) {
+  let v = verCache.get(len);
+  if (!v) {
+    const q = qrcode(0, "M");
+    q.addData("a".repeat(len), "Byte");
+    q.make();
+    v = (q.getModuleCount() - 17) / 4;
+    verCache.set(len, v);
+  }
+  return v;
+}
+
+function getQR(key, bytes, maxLen) {
+  if (qrCache.key !== key) {
+    let s = "";
+    for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+    const qr = qrcode(qrVersion(Math.max(maxLen || 0, bytes.length)), "M");
+    qr.addData(s, "Byte");
+    qr.make();
+    qrCache = {
+      key: key,
+      qr: qr
+    };
+  }
+  return qrCache.qr;
+}
+
+function drawQR(canvas, qr, cssPx) {
+  const n = qr.getModuleCount(), quiet = 4, total = n + quiet * 2;
+  const dpr = window.devicePixelRatio || 1;
+  const dev = Math.max(total * 2, Math.floor(cssPx * dpr));
+  const px = Math.max(2, Math.floor(dev / total));
+  canvas.width = canvas.height = dev;
+  canvas.style.width = canvas.style.height = dev / dpr + "px";
+  const off = Math.floor((dev - px * total) / 2);
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, dev, dev);
+  ctx.fillStyle = "#000";
+  for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (qr.isDark(r, c)) ctx.fillRect(off + (c + quiet) * px, off + (r + quiet) * px, px, px);
+}
+
+async function wake(on) {
+  try {
+    if (on) {
+      if (!S.wake && navigator.wakeLock) {
+        const w = await navigator.wakeLock.request("screen");
+        w.addEventListener("release", () => {
+          if (S.wake === w) S.wake = null;
+        });
+        S.wake = w;
+      }
+    } else if (S.wake) {
+      await S.wake.release();
+      S.wake = null;
+    }
+  } catch {
+    S.wake = null;
+  }
+}
+
+const S = {
+  transport: null,
+  sha: null,
+  mode: P.MODE.TEXT,
+  keyId: null,
+  session: null,
+  playing: false,
+  slot: 0,
+  loops: 0,
+  timer: null,
+  wake: null,
+  fps: 5,
+  size: 85,
+  busy: false,
+  step: "compose",
+  e2ee: false,
+  peer: null,
+  file: null,
+  chunk: 250,
+  zinfo: ""
+};
+
+const KEY = "qrsend.settings";
+
+function saveSettings() {
+  try {
+    localStorage.setItem(KEY, JSON.stringify({
+      fps: S.fps,
+      size: S.size,
+      chunk: S.chunk
+    }));
+  } catch {}
+}
+
+function applySettings(o) {
+  if (o.fps >= .5 && o.fps <= 15) S.fps = o.fps;
+  if (o.size >= 30 && o.size <= 100) S.size = o.size;
+  if ([ 250, 500, 1e3, 1500 ].includes(o.chunk)) S.chunk = o.chunk;
+}
+
+function syncSettingsUi() {
+  $("fps").value = S.fps;
+  $("fps-val").textContent = S.fps + " fps";
+  $("size").value = S.size;
+  $("size-val").textContent = S.size + "%";
+  $("kfps").value = S.fps;
+  $("kfps-val").textContent = S.fps + " fps";
+  $("ksize").value = S.size;
+  $("ksize-val").textContent = S.size + "%";
+}
+
+try {
+  applySettings(JSON.parse(localStorage.getItem(KEY)) || {});
+} catch {}
+
+syncSettingsUi();
+
+observeStage($("stage"), () => {
+  if (S.session) renderSlot();
+});
+
+observeStage($("kstage"));
+
+function qrTarget() {
+  return Math.max(96, Math.floor((stageSide($("stage")) - 28) * S.size / 100));
+}
+
+function updateCounter() {
+  const n = Array.from($("msg").value).length;
+  $("msg-count").textContent = S.file ? fmtSize(S.file.size) : `${n.toLocaleString("en-US")} chars`;
+  $("prepare").disabled = n === 0 && !S.file;
+}
+
+function updatePrepareLabel() {
+  $("prepare").textContent = S.e2ee ? "Next: scan key" : "Prepare QR";
+}
+
+$("msg").addEventListener("input", updateCounter);
+
+$("clear").onclick = () => {
+  if (S.file) {
+    setFile(null);
+    return;
+  }
+  $("msg").value = "";
+  updateCounter();
+  $("msg").focus();
+};
+
+const FILE_OVERHEAD = 7e4;
+
+function setFile(f) {
+  S.file = f;
+  $("msg-box").hidden = !!f;
+  $("file-card").hidden = !f;
+  $("pick-file").querySelector("span").textContent = f ? "Another file" : "File";
+  $("clear").textContent = f ? "Remove file" : "Clear";
+  if (f) {
+    $("file-name").textContent = P.sanitizeFileName(f.name);
+    const frames = Math.ceil(f.size / S.chunk);
+    $("file-meta").textContent = `${fmtSize(f.size)} · ${frames.toLocaleString("en-US")} frames · ≈ ${fmtTime(frames / S.fps)}`;
+  }
+  showErr($("send-err"), "");
+  updateCounter();
+}
+
+$("pick-file").onclick = () => $("file-input").click();
+
+$("file-input").onchange = e => {
+  const f = e.target.files && e.target.files[0];
+  e.target.value = "";
+  if (!f) return;
+  if (f.size === 0) {
+    showErr($("send-err"), "The file is empty.");
+    return;
+  }
+  if (f.size + FILE_OVERHEAD > P.LIMITS.maxTransport) {
+    showErr($("send-err"), `The file (${fmtSize(f.size)}) is over 4 GB.`);
+    return;
+  }
+  setFile(f);
+};
+
+function dropPeer() {
+  if (S.peer) {
+    E.wipe(S.peer);
+    S.peer = null;
+  }
+}
+
+function sendSetE2ee(on) {
+  S.e2ee = on;
+  if (!on) dropPeer();
+  markAdvButtons();
+  updatePrepareLabel();
+}
+
+function updateSendChip() {
+  const chip = $("send-e2ee"), on = !!S.session && S.mode === P.MODE.E2EE && !!S.keyId;
+  chip.classList.toggle("off", !on);
+  if (on) chip.lastElementChild.textContent = "E2EE · " + P.formatId(S.keyId);
+}
+
+function setSendStep(step) {
+  S.step = step;
+  const player = step === "player", key = step === "key", compose = step === "compose";
+  $("compose").hidden = !compose;
+  $("keystep").hidden = !key;
+  $("player").hidden = !player;
+  $("adv-send").hidden = !compose;
+  if (!key && KS.cam.running) KS.cam.stop();
+  if (!key) {
+    KS.asm.reset();
+    KS.note = "";
+  }
+  updateSendChip();
+}
+
+function wipeSend() {
+  senderStop();
+  if (KS.cam.running) KS.cam.stop();
+  KS.asm.reset();
+  KS.note = "";
+  KS.hits = [];
+  dropPeer();
+  if (S.transport) E.wipe(S.transport);
+  S.session = null;
+  S.transport = null;
+  S.sha = null;
+  S.keyId = null;
+  S.mode = P.MODE.TEXT;
+  S.slot = 0;
+  S.loops = 0;
+  S.zinfo = "";
+  qrCache = {
+    key: null,
+    qr: null
+  };
+  const c = $("qr");
+  c.getContext("2d").clearRect(0, 0, c.width, c.height);
+  $("msg").value = "";
+  setFile(null);
+  setText($("send-status"), "");
+  $("send-stats").textContent = "";
+  $("send-meter").classList.add("off");
+  $("send-bar").style.width = "0";
+  showErr($("send-err"), "");
+  setSendStep("compose");
+  updatePlayBtn();
+}
+
+function senderStop() {
+  S.playing = false;
+  clearTimeout(S.timer);
+  wake(false);
+  updatePlayBtn();
+}
+
+function pauseSend(msg) {
+  senderStop();
+  setText($("send-status"), msg);
+  renderSlot();
+}
+
+function updatePlayBtn() {
+  const b = $("play");
+  b.querySelector("span").textContent = S.playing ? "Pause" : S.slot > 0 || S.loops > 0 ? "Resume" : "Start";
+  b.querySelector("use").setAttribute("href", S.playing ? "#i-pause" : "#i-play");
+}
+
+$("prepare").onclick = prepare;
+
+async function prepare() {
+  const text = $("msg").value, file = S.file;
+  if (S.busy || !text && !file) return;
+  if (S.e2ee && !S.peer) return startKeyStep();
+  S.busy = true;
+  const btn = $("prepare");
+  btn.disabled = true;
+  btn.textContent = "Preparing…";
+  showErr($("send-err"), "");
+  let data = null;
+  try {
+    let meta, zdata = null;
+    if (file) {
+      try {
+        data = new Uint8Array(await file.arrayBuffer());
+      } catch (e) {
+        throw new Error("could not read the file (" + (e?.name === "NotReadableError" ? "it was changed or is unavailable" : "out of memory?") + ")");
+      }
+      meta = {
+        k: "file",
+        n: P.sanitizeFileName(file.name).slice(0, 255),
+        t: (file.type || "").slice(0, 100),
+        s: data.length
+      };
+    } else {
+      data = (new TextEncoder).encode(text);
+      meta = {};
+    }
+    S.zinfo = "";
+    if (file) {
+      setText($("send-status"), "Compressing…");
+      zdata = await P.deflate(data);
+      if (zdata) {
+        S.zinfo = ` · compressed to ${fmtSize(zdata.length)}`;
+        meta.z = "dr";
+      }
+    }
+    const container = P.packContainer(meta, zdata || data);
+    let transport = container, mode = P.MODE.TEXT, keyId = null;
+    if (S.e2ee) {
+      try {
+        ({transport: transport, keyId: keyId} = await E.seal(S.peer, container));
+        mode = P.MODE.E2EE;
+      } catch (e) {
+        throw new Error("key rejected, scan it again");
+      } finally {
+        E.wipe(container);
+        dropPeer();
+      }
+    }
+    const sha = await P.sha256(transport);
+    Object.assign(S, {
+      transport: transport,
+      mode: mode,
+      keyId: keyId,
+      sha: sha
+    });
+    buildSession();
+    setSendStep("player");
+  } catch (e) {
+    showErr($("send-err"), (S.file ? "Could not prepare the file: " : "Could not prepare the text: ") + (e?.message || e));
+  } finally {
+    E.wipe(data);
+    S.busy = false;
+    updatePrepareLabel();
+    updateCounter();
+  }
+}
+
+function buildSession() {
+  senderStop();
+  S.session = new P.SenderSession(S.transport, S.sha, S.chunk, {
+    mode: S.mode,
+    keyId: S.keyId,
+    fountain: true
+  });
+  S.slot = 0;
+  S.loops = 0;
+  setText($("send-status"), "Ready. Press Start.");
+  updatePlayBtn();
+  updateSendChip();
+  requestAnimationFrame(renderSlot);
+}
+
+function renderSlot() {
+  const ses = S.session;
+  if (!ses || !$("stage").clientWidth) return;
+  const f = ses.frameAtSlot(S.slot, S.loops);
+  try {
+    drawQR($("qr"), getQR(ses.sid + ":" + ses.salt + ":" + S.loops + ":" + S.slot, f.bytes, ses.maxFrameLen), qrTarget());
+  } catch (e) {
+    senderStop();
+    showErr($("send-err"), "Could not build the QR code: " + (e?.message || e));
+    return;
+  }
+  const started = S.playing || S.slot > 0 || S.loops > 0;
+  const pct = S.slot / ses.slotCount * 100, cycle = fmtTime(ses.slotCount / S.fps);
+  $("send-meter").classList.toggle("off", !started);
+  $("send-bar").style.width = pct.toFixed(1) + "%";
+  $("send-stats").textContent = started ? `${f.kind === "header" ? "Header" : `${f.index + 1}/${ses.totalChunks}`} · lap ${S.loops + 1} · ≈ ${cycle}` : `${ses.totalChunks} frames · ≈ ${cycle}${S.zinfo}`;
+}
+
+function tick() {
+  if (!S.playing) return;
+  S.slot++;
+  if (S.slot >= S.session.slotCount) {
+    S.slot = 0;
+    S.loops++;
+  }
+  renderSlot();
+  S.timer = setTimeout(tick, 1e3 / S.fps);
+}
+
+$("play").onclick = () => {
+  if (!S.session) return;
+  if (S.playing) pauseSend("Paused"); else {
+    S.playing = true;
+    wake(true);
+    updatePlayBtn();
+    setText($("send-status"), "Sending", "ok");
+    S.timer = setTimeout(tick, 1e3 / S.fps);
+  }
+};
+
+$("restart").onclick = () => {
+  if (!S.session) return;
+  senderStop();
+  S.slot = 0;
+  S.loops = 0;
+  S.session.reseed();
+  updatePlayBtn();
+  setText($("send-status"), "Ready. Press Start.");
+  renderSlot();
+};
+
+const onFps = e => {
+  S.fps = parseFloat(e.target.value);
+  syncSettingsUi();
+  saveSettings();
+  if (S.playing) {
+    clearTimeout(S.timer);
+    S.timer = setTimeout(tick, 1e3 / S.fps);
+  }
+  if (K.timer) {
+    clearTimeout(K.timer);
+    K.timer = setTimeout(keyStep, 1e3 / S.fps);
+  }
+  if (S.file) setFile(S.file);
+  renderSlot();
+};
+
+const onSize = e => {
+  S.size = +e.target.value;
+  syncSettingsUi();
+  saveSettings();
+  renderSlot();
+  keyDraw();
+};
+
+$("fps").oninput = onFps;
+
+$("kfps").oninput = onFps;
+
+$("size").oninput = onSize;
+
+$("ksize").oninput = onSize;
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && (S.playing || K.timer)) wake(true);
+});
+
+const KS = {
+  asm: new P.Assembler,
+  hits: [],
+  note: "",
+  busy: false,
+  lastUi: 0
+};
+
+KS.cam = makeScanner({
+  video: $("kvideo"),
+  box: $("kscanner"),
+  zoomBox: $("kzoom-box"),
+  isActive: () => cur === "send" && S.step === "key",
+  onBytes: b => onKeyBytes(b),
+  onError: m => showErr($("send-err"), m),
+  onChange: () => renderKey(true)
+});
+
+function startKeyStep() {
+  setSendStep("key");
+  KS.asm.reset();
+  KS.note = "";
+  KS.hits = [];
+  renderKey(true);
+  KS.cam.start();
+}
+
+function cancelKeyStep() {
+  setSendStep("compose");
+  showErr($("send-err"), "");
+}
+
+$("key-cancel").onclick = cancelKeyStep;
+
+$("key-start").onclick = () => {
+  if (KS.cam.running) KS.cam.stop(); else KS.cam.start();
+};
+
+function onKeyBytes(bytes) {
+  if (KS.busy) return;
+  const ev = KS.asm.accept(bytes);
+  const okKey = h => h.mode === P.MODE.KEY && h.totalSize === E.PK_LEN;
+  switch (ev.kind) {
+   case "header":
+    if (!okKey(ev.header)) {
+      KS.asm.reset();
+      KS.note = "This is not a key. The receiver must turn on E2EE in Advanced.";
+    } else KS.note = "";
+    renderKey(true);
+    return;
+
+   case "other":
+    if (okKey(ev.header)) {
+      KS.asm.adopt(ev.header);
+      KS.hits = [];
+    }
+    break;
+
+   case "chunk":
+   case "dup":
+    KS.hits.push(performance.now());
+    break;
+
+   case "complete":
+    KS.hits.push(performance.now());
+    finishKey();
+    return;
+
+   default:
+    break;
+  }
+  renderKey(false);
+}
+
+async function finishKey() {
+  KS.busy = true;
+  KS.cam.stop();
+  try {
+    setText($("key-status"), "Checking key…");
+    if (!await KS.asm.verify()) {
+      KS.asm.reset();
+      KS.note = "Key error. Scan it again.";
+      renderKey(true);
+      return;
+    }
+    S.peer = KS.asm.buf.slice();
+    KS.asm.reset();
+    setSendStep("compose");
+    await prepare();
+  } catch (e) {
+    dropPeer();
+    setSendStep("compose");
+    showErr($("send-err"), "Key rejected: " + (e?.message || e));
+  } finally {
+    KS.busy = false;
+  }
+}
+
+function renderKey(force) {
+  const now = performance.now();
+  if (!force && now - KS.lastUi < 100) return;
+  KS.lastUi = now;
+  const a = KS.asm, h = a.header;
+  KS.hits = KS.hits.filter(t => now - t < 2e3);
+  $("kscanner").classList.toggle("locked", KS.cam.running && KS.hits.length > 0);
+  $("key-meter").classList.toggle("off", !h);
+  drawMapOn($("kmap"), a);
+  if (!KS.busy) {
+    if (KS.note) setText($("key-status"), KS.note, "bad"); else if (!h) setText($("key-status"), KS.cam.running ? "Point the camera at the key QR code." : "Press “Scan key”."); else setText($("key-status"), `Receiving key… ${Math.floor(a.count / h.totalChunks * 100)}%`, "ok");
+  }
+  $("key-stats").textContent = h ? `${a.count}/${h.totalChunks}` : "";
+  const b = $("key-start");
+  b.querySelector("span").textContent = KS.cam.running ? "Stop" : "Scan key";
+  b.querySelector("use").setAttribute("href", KS.cam.running ? "#i-pause" : "#i-play");
+}
+
+function drawMapOn(c, a) {
+  const ctx = c.getContext("2d");
+  ctx.clearRect(0, 0, c.width, c.height);
+  if (!a.header) return;
+  if (a.fountain) {
+    ctx.fillStyle = "rgba(109,255,43,.85)";
+    ctx.fillRect(0, 0, Math.round(c.width * a.progress), c.height);
+    return;
+  }
+  const n = a.header.totalChunks, cols = c.width;
+  for (let x = 0; x < cols; x++) {
+    const s = Math.floor(x * n / cols), e = Math.max(s + 1, Math.floor((x + 1) * n / cols));
+    let got = 0;
+    for (let i = s; i < e && i < n; i++) got += a.have[i];
+    const frac = got / (Math.min(e, n) - s);
+    if (frac > 0) {
+      ctx.fillStyle = `rgba(109,255,43,${.25 + .75 * frac})`;
+      ctx.fillRect(x, 0, 1, c.height);
+    }
+  }
+}
+
+const IDLE_TEXT = "Point the camera at the QR code.";
+
+const R = {
+  asm: new P.Assembler,
+  done: false,
+  busy: false,
+  pending: null,
+  lastUi: 0,
+  hits: [],
+  file: null,
+  fileData: null,
+  fileName: "",
+  view: "scan",
+  e2ee: false,
+  key: null,
+  note: ""
+};
+
+R.cam = makeScanner({
+  video: $("video"),
+  box: $("scanner"),
+  zoomBox: $("zoom-box"),
+  isActive: () => cur === "recv" && R.view === "scan",
+  onBytes: (b, t) => onFrame(b, t),
+  onError: m => showErr($("recv-err"), m),
+  onChange: () => {
+    setScanBtn();
+  }
+});
+
+observeStage($("rstage"));
+
+observeStage($("rkstage"), () => keyDraw());
+
+const K = {
+  session: null,
+  slot: 0,
+  timer: null
+};
+
+function keyDraw() {
+  if (!K.session || !$("rkstage").clientWidth) return;
+  const f = K.session.frameAtSlot(K.slot);
+  const side = Math.max(96, Math.floor((stageSide($("rkstage")) - 28) * S.size / 100));
+  try {
+    drawQR($("kqr"), getQR("k" + K.session.sid + ":" + K.slot, f.bytes, K.session.maxFrameLen), side);
+  } catch {}
+}
+
+function startKeyLoop() {
+  stopKeyLoop();
+  wake(true);
+  keyStep();
+}
+
+function keyStep() {
+  if (!K.session) return;
+  keyDraw();
+  K.slot = (K.slot + 1) % K.session.slotCount;
+  K.timer = setTimeout(keyStep, 1e3 / S.fps);
+}
+
+function stopKeyLoop() {
+  clearTimeout(K.timer);
+  K.timer = null;
+  wake(false);
+}
+
+function applyView() {
+  const v = R.view;
+  $("rstage").hidden = v !== "scan";
+  $("rkstage").hidden = v !== "key";
+  $("kdock").hidden = v !== "key";
+  $("result").hidden = v !== "done";
+  $("scan-start").hidden = v !== "scan";
+  $("key-go").hidden = v !== "key";
+  $("copy").hidden = v !== "done";
+}
+
+function recvClearResult() {
+  R.file = null;
+  $("res-text").value = "";
+  if (R.fileData) {
+    R.fileData.fill(0);
+    R.fileData = null;
+  }
+  R.fileName = "";
+  $("res-file").hidden = true;
+  $("res-textbox").hidden = false;
+  const lab = $("copy");
+  lab.querySelector("span").textContent = "Copy text";
+  lab.querySelector("use").setAttribute("href", "#i-file");
+}
+
+function recvClearStream() {
+  R.cam.stop();
+  R.asm.reset();
+  R.pending = null;
+  R.done = false;
+  R.hits = [];
+  R.note = "";
+  $("switch-box").hidden = true;
+  showErr($("recv-err"), "");
+}
+
+function recvReset() {
+  recvClearStream();
+  recvClearResult();
+  if (R.e2ee) {
+    recvNewKey();
+    return;
+  }
+  R.view = "scan";
+  applyView();
+  renderRecv(true);
+}
+
+const disarmReset = confirmTap($("scan-reset"), () => R.asm.count > 0 || !!R.file, recvReset);
+
+function destroyKey() {
+  if (R.key) {
+    R.key.destroy();
+    R.key = null;
+  }
+}
+
+function recvEndE2ee() {
+  stopKeyLoop();
+  K.session = null;
+  destroyKey();
+  R.e2ee = false;
+  markAdvButtons();
+}
+
+async function recvSetE2ee(on) {
+  if (R.busy || on === R.e2ee) return;
+  recvClearStream();
+  recvClearResult();
+  if (!on) {
+    recvEndE2ee();
+    R.view = "scan";
+    applyView();
+    renderRecv(true);
+    return;
+  }
+  R.e2ee = true;
+  markAdvButtons();
+  await recvNewKey();
+}
+
+async function recvNewKey() {
+  stopKeyLoop();
+  destroyKey();
+  try {
+    R.key = await E.EphemeralKey.create(() => recvKeyExpired());
+    K.session = new P.SenderSession(R.key.pk, await P.sha256(R.key.pk), CHUNK, {
+      mode: P.MODE.KEY
+    });
+  } catch (e) {
+    destroyKey();
+    R.e2ee = false;
+    markAdvButtons();
+    R.view = "scan";
+    applyView();
+    renderRecv(true);
+    showErr($("recv-err"), "Could not create the key: " + (e?.message || e));
+    return;
+  }
+  K.slot = 0;
+  R.view = "key";
+  applyView();
+  renderRecv(true);
+  requestAnimationFrame(startKeyLoop);
+}
+
+function recvKeyExpired() {
+  R.key = null;
+  stopKeyLoop();
+  K.session = null;
+  recvClearStream();
+  R.view = "scan";
+  applyView();
+  R.note = "The key expired (15 min). Press “Reset”.";
+  renderRecv(true);
+}
+
+function recvLeave() {
+  disarmReset();
+  if (R.e2ee) recvEndE2ee();
+  recvClearStream();
+  recvClearResult();
+  R.view = "scan";
+  applyView();
+}
+
+$("key-go").onclick = () => {
+  stopKeyLoop();
+  R.view = "scan";
+  applyView();
+  renderRecv(true);
+  R.cam.start();
+};
+
+function setScanBtn() {
+  const b = $("scan-start");
+  b.querySelector("span").textContent = R.cam.running ? "Stop" : R.done ? "Retry" : R.asm.header ? "Resume" : "Start receiving";
+  b.querySelector("use").setAttribute("href", R.cam.running ? "#i-pause" : "#i-play");
+}
+
+$("scan-start").onclick = () => {
+  if (R.cam.running) {
+    R.cam.stop();
+    renderRecv(true);
+  } else if (R.done) {
+    recvClearStream();
+    R.view = "scan";
+    applyView();
+    renderRecv(true);
+    R.cam.start();
+  } else R.cam.start();
+};
+
+function recvCheckHeader(h) {
+  if (h.mode === P.MODE.KEY) return "This is a receiver key. Point the camera at the sender screen.";
+  if (R.e2ee) {
+    if (h.mode !== P.MODE.E2EE) return "The transfer is not encrypted. Rejected.";
+    if (!R.key) return "The key was already used or expired. Press “Reset”.";
+    if (!P.bytesEqual(h.keyId, R.key.id)) return "The transfer is for a different key. Press “Reset”.";
+    return "";
+  }
+  if (h.mode === P.MODE.E2EE) return "The transfer is encrypted. Turn on E2EE in Advanced.";
+  return "";
+}
+
+function decodeAny(bytes, text) {
+  try {
+    return new TextDecoder("utf-8", {
+      fatal: true
+    }).decode(bytes);
+  } catch {}
+  if (typeof text === "string" && text.length) return text;
+  let s = "";
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return s;
+}
+
+function openRaw(bytes, text) {
+  R.done = true;
+  R.cam.stop();
+  R.hits = [];
+  R.file = true;
+  R.view = "done";
+  applyView();
+  $("res-text").value = decodeAny(bytes, text);
+  setText($("recv-status"), "Done", "ok");
+  try {
+    navigator.vibrate && navigator.vibrate(120);
+  } catch {}
+  showErr($("recv-err"), "");
+  renderRecv(true);
+}
+
+function onFrame(bytes, text) {
+  if (R.done || R.busy) return;
+  const ev = R.asm.accept(bytes);
+  switch (ev.kind) {
+   case "foreign":
+    if (!R.asm.header && !R.e2ee && bytes.length) openRaw(bytes, text);
+    return;
+
+   case "header":
+    {
+      const bad = recvCheckHeader(ev.header);
+      if (bad) {
+        R.asm.reset();
+        R.hits = [];
+        R.note = bad;
+      } else R.note = "";
+      renderRecv(true);
+      return;
+    }
+
+   case "nomem":
+    R.hits = [];
+    R.note = `Not enough memory for ${fmtSize(ev.header.totalSize)}.`;
+    renderRecv(true);
+    return;
+
+   case "other":
+    if (!recvCheckHeader(ev.header)) {
+      R.pending = ev.header;
+      $("switch-box").hidden = false;
+    }
+    break;
+
+   case "chunk":
+   case "dup":
+    R.hits.push(performance.now());
+    break;
+
+   case "complete":
+    R.hits.push(performance.now());
+    finishReceive();
+    return;
+
+   default:
+    break;
+  }
+  renderRecv(false);
+}
+
+$("switch-btn").onclick = () => {
+  if (!R.pending) return;
+  const nh = R.pending;
+  try {
+    R.asm.adopt(nh);
+  } catch {
+    R.asm.reset();
+    R.pending = null;
+    $("switch-box").hidden = true;
+    R.note = `Not enough memory for ${fmtSize(nh.totalSize)}.`;
+    renderRecv(true);
+    return;
+  }
+  R.pending = null;
+  R.hits = [];
+  $("switch-box").hidden = true;
+  renderRecv(true);
+};
+
+function renderRecv(force) {
+  const now = performance.now();
+  if (!force && now - R.lastUi < 100) return;
+  R.lastUi = now;
+  const a = R.asm, h = a.header;
+  R.hits = R.hits.filter(t => now - t < 2e3);
+  const rate = R.hits.length / 2;
+  const pct = a.progress * 100;
+  const chip = $("recv-e2ee");
+  chip.classList.toggle("off", !R.e2ee);
+  if (R.e2ee) chip.lastElementChild.textContent = R.key ? "E2EE · " + P.formatId(R.key.id) : "E2EE";
+  $("recv-meter").classList.toggle("off", !h || R.view === "key");
+  $("scanner").classList.toggle("locked", R.cam.running && rate > 0);
+  drawMapOn($("map"), a);
+  if (R.view === "key") {
+    setText($("recv-status"), "Show this QR code to the sender.", "ok");
+    $("recv-stats").textContent = "One-time key";
+    setScanBtn();
+    return;
+  }
+  if (!R.done) {
+    if (!h) setText($("recv-status"), R.note || (R.cam.running ? "Looking for a QR code…" : IDLE_TEXT), R.note ? "bad" : ""); else if (!R.cam.running) setText($("recv-status"), "Paused"); else if (a.count === 0 && !a.stats.syms) setText($("recv-status"), `Header received · ${fmtSize(h.totalSize)}`, "ok"); else setText($("recv-status"), `Receiving… ${pct.toFixed(0)}%`, "ok");
+  }
+  $("recv-stats").textContent = h ? (a.fountain ? `${a.stats.syms}/≈${Math.ceil(h.totalChunks * 1.2)}` : `${a.count}/${h.totalChunks}`) + (a.stats.corrupt ? ` · corrupt ${a.stats.corrupt}` : "") + (R.cam.running ? ` · ${rate.toFixed(1)} fps` : "") : "";
+  setScanBtn();
+}
+
+async function finishReceive() {
+  R.busy = true;
+  R.cam.stop();
+  renderRecv(true);
+  setText($("recv-status"), "Verifying…");
+  let plain = null;
+  try {
+    if (!await R.asm.verify()) {
+      R.done = true;
+      setScanBtn();
+      setText($("recv-status"), "Checksum mismatch. Press “Retry”.", "bad");
+      return;
+    }
+    R.done = true;
+    const e2ee = R.asm.header.mode === P.MODE.E2EE;
+    if (e2ee) {
+      setText($("recv-status"), "Decrypting…");
+      try {
+        plain = await R.key.open(R.asm.buf);
+      } catch {
+        setText($("recv-status"), "Decryption failed. Press “Retry”.", "bad");
+        setScanBtn();
+        return;
+      }
+    } else plain = R.asm.buf;
+    await openText(plain, e2ee);
+  } catch (e) {
+    R.done = true;
+    setScanBtn();
+    setText($("recv-status"), "Error: " + (e?.message || e), "bad");
+  } finally {
+    if (plain) E.wipe(plain);
+    R.busy = false;
+  }
+}
+
+async function openText(plain, e2ee) {
+  try {
+    const f = P.Assembler.parseContainer(plain);
+    if (f.compressed) {
+      setText($("recv-status"), "Unpacking…");
+      f.data = await P.inflate(f.data, f.size);
+    }
+    if (f.kind === "file") return openFile(f, e2ee);
+    const text = new TextDecoder("utf-8", {
+      fatal: true
+    }).decode(f.data);
+    R.file = true;
+    R.view = "done";
+    applyView();
+    $("res-text").value = text;
+    setText($("recv-status"), "Done", "ok");
+    if (e2ee) {
+      destroyKey();
+      renderRecv(true);
+    }
+    try {
+      navigator.vibrate && navigator.vibrate(120);
+    } catch {}
+    showErr($("recv-err"), "");
+  } catch (e) {
+    showErr($("recv-err"), "Could not open the data: " + (e?.message === "size mismatch" ? "size mismatch" : "not text, or corrupted") + ".");
+    setScanBtn();
+  }
+}
+
+function openFile(f, e2ee) {
+  R.fileData = f.data.slice();
+  R.fileName = P.sanitizeFileName(f.name);
+  R.file = true;
+  R.view = "done";
+  applyView();
+  $("res-textbox").hidden = true;
+  $("res-file").hidden = false;
+  $("res-name").textContent = R.fileName;
+  $("res-meta").textContent = fmtSize(R.fileData.length) + (f.mime ? " · " + f.mime : "");
+  const b = $("copy");
+  b.querySelector("span").textContent = "Save file";
+  b.querySelector("use").setAttribute("href", "#i-down");
+  setText($("recv-status"), "File received", "ok");
+  if (e2ee) {
+    destroyKey();
+    renderRecv(true);
+  }
+  try {
+    navigator.vibrate && navigator.vibrate(120);
+  } catch {}
+  showErr($("recv-err"), "");
+}
+
+async function saveFile() {
+  if (!R.fileData) return;
+  const label = $("copy").querySelector("span");
+  try {
+    const url = URL.createObjectURL(new Blob([ R.fileData ], {
+      type: "application/octet-stream"
+    }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = R.fileName || "file";
+    a.rel = "noopener";
+    a.hidden = true;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 6e4);
+    label.textContent = "Saved";
+  } catch (e) {
+    label.textContent = "Save failed";
+    showErr($("recv-err"), "Could not save: " + (e?.message || e));
+  }
+  setTimeout(() => {
+    label.textContent = "Save file";
+  }, 2500);
+}
+
+$("copy").onclick = async () => {
+  if (R.fileData) return saveFile();
+  const t = $("res-text").value, label = $("copy").querySelector("span");
+  let ok = false;
+  try {
+    await navigator.clipboard.writeText(t);
+    ok = true;
+  } catch {}
+  if (!ok) {
+    const el = $("res-text");
+    el.focus();
+    el.select();
+    try {
+      ok = document.execCommand("copy");
+    } catch {}
+  }
+  label.textContent = ok ? "Copied" : "Not copied";
+  setTimeout(() => {
+    label.textContent = "Copy text";
+  }, 2e3);
+};
+
+window.addEventListener("pagehide", () => {
+  R.cam.stop();
+  KS.cam.stop();
+  senderStop();
+  dropPeer();
+  recvEndE2ee();
+});
+
+markAdvButtons();
+
+updatePrepareLabel();
+
+updateCounter();
+
+applyView();
+
+renderRecv(true);
