@@ -19,7 +19,8 @@ const LIMITS = {
   maxKeyCard: 4096,
   minChunk: 64,
   maxChunk: 2e3,
-  minFountainBlocks: 128,
+  minFountainBlocks: 8,
+  expectOverhead: 1.1,
   headerEvery: 16
 };
 
@@ -85,7 +86,7 @@ function unpackContainer(buf) {
 
 function putPrefix(v, type, sid) {
   v.setUint8(0, 70);
-  v.setUint8(1, 75);
+  v.setUint8(1, 50);
   v.setUint8(2, type);
   v.setUint32(3, sid, false);
 }
@@ -133,7 +134,7 @@ function parseFrame(b) {
   if (!(b instanceof Uint8Array) || b.length < 15 || b.length > 4096) return {
     kind: "foreign"
   };
-  if (b[0] !== 70 || b[1] !== 75) return {
+  if (b[0] !== 70 || b[1] !== 50) return {
     kind: "foreign"
   };
   const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
@@ -290,7 +291,7 @@ class Assembler {
   get progress() {
     if (!this.header) return 0;
     const K = this.header.totalChunks, direct = this.count / K;
-    return this.fountain ? Math.max(direct, Math.min(.99, this.stats.syms / (1.2 * K))) : direct;
+    return this.fountain ? Math.max(direct, Math.min(.99, this.stats.syms / (LIMITS.expectOverhead * K))) : direct;
   }
   adopt(h) {
     this.reset();

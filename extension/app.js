@@ -22,7 +22,7 @@ for (const el of document.querySelectorAll(".error")) el.onclick = () => {
   el.hidden = true;
 };
 
-const CHUNK = 250;
+const CHUNK = 272;
 
 function observeStage(stage, onFit) {
   const fit = () => {
@@ -68,7 +68,10 @@ function makeScanner({video: video, box: box, zoomBox: zoomBox, isActive: isActi
     gen: 0,
     z: 1,
     zmax: DIGITAL_ZOOM_MAX,
-    hw: null
+    hw: null,
+    roi: null,
+    miss: 0,
+    vfc: 0
   };
   const work = document.createElement("canvas");
   const ctx = work.getContext("2d", {
@@ -88,6 +91,7 @@ function makeScanner({video: video, box: box, zoomBox: zoomBox, isActive: isActi
   function setZoom(z) {
     z = Math.min(sc.zmax, Math.max(1, z));
     sc.z = z;
+    sc.roi = null;
     if (sc.hw) {
       video.style.transform = "";
       sc.hw.tr.applyConstraints({
@@ -176,33 +180,100 @@ function makeScanner({video: video, box: box, zoomBox: zoomBox, isActive: isActi
   }, {
     passive: false
   });
+  function roiRect(base) {
+    const r = sc.roi;
+    if (!r) return null;
+    const x0 = Math.max(base.sx, r.x), y0 = Math.max(base.sy, r.y);
+    const x1 = Math.min(base.sx + base.sw, r.x + r.w), y1 = Math.min(base.sy + base.sh, r.y + r.h);
+    if (x1 - x0 < 128 || y1 - y0 < 128) return null;
+    return {
+      sx: x0,
+      sy: y0,
+      sw: x1 - x0,
+      sh: y1 - y0
+    };
+  }
+  function scan(rect, cap) {
+    const k = Math.min(1, cap / Math.max(rect.sw, rect.sh));
+    const w = Math.round(rect.sw * k), h = Math.round(rect.sh * k);
+    if (work.width !== w || work.height !== h) {
+      work.width = w;
+      work.height = h;
+    }
+    ctx.drawImage(video, rect.sx, rect.sy, rect.sw, rect.sh, 0, 0, w, h);
+    const img = ctx.getImageData(0, 0, w, h);
+    return {
+      code: jsQR(img.data, w, h, {
+        inversionAttempts: "dontInvert"
+      }),
+      kx: w / rect.sw,
+      ky: h / rect.sh
+    };
+  }
+  function track(code, rect, kx, ky, vw, vh) {
+    const loc = code.location;
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const c of [ loc.topLeftCorner, loc.topRightCorner, loc.bottomRightCorner, loc.bottomLeftCorner ]) {
+      const x = rect.sx + c.x / kx, y = rect.sy + c.y / ky;
+      if (x < x0) x0 = x;
+      if (x > x1) x1 = x;
+      if (y < y0) y0 = y;
+      if (y > y1) y1 = y;
+    }
+    const side = Math.min(vw, vh, Math.max(256, Math.ceil(Math.max(x1 - x0, y1 - y0) * 1.6 / 64) * 64));
+    sc.roi = {
+      x: Math.min(vw - side, Math.max(0, Math.round((x0 + x1) / 2 - side / 2))),
+      y: Math.min(vh - side, Math.max(0, Math.round((y0 + y1) / 2 - side / 2))),
+      w: side,
+      h: side
+    };
+  }
+  function next() {
+    if (!sc.running) return;
+    const hasVfc = typeof video.requestVideoFrameCallback === "function";
+    let done = false;
+    const go = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(sc.timer);
+      if (sc.vfc) video.cancelVideoFrameCallback(sc.vfc);
+      sc.vfc = 0;
+      loop();
+    };
+    if (hasVfc) sc.vfc = video.requestVideoFrameCallback(go);
+    sc.timer = setTimeout(go, hasVfc ? 250 : 30);
+  }
   function loop() {
     if (!sc.running) return;
-    const t0 = performance.now();
     try {
       if (video.readyState >= 2 && video.videoWidth) {
         const vw = video.videoWidth, vh = video.videoHeight;
-        let sx = 0, sy = 0, sw = vw, sh = vh;
+        const base = {
+          sx: 0,
+          sy: 0,
+          sw: vw,
+          sh: vh
+        };
         if (!sc.hw && sc.z > 1) {
-          sw = sh = Math.min(vw, vh) / sc.z;
-          sx = (vw - sw) / 2;
-          sy = (vh - sh) / 2;
+          base.sw = base.sh = Math.min(vw, vh) / sc.z;
+          base.sx = (vw - base.sw) / 2;
+          base.sy = (vh - base.sh) / 2;
         }
-        const k = Math.min(1, 1280 / Math.max(sw, sh));
-        const w = Math.round(sw * k), h = Math.round(sh * k);
-        if (work.width !== w || work.height !== h) {
-          work.width = w;
-          work.height = h;
+        const rect = roiRect(base) || base;
+        const full = rect === base;
+        const res = scan(rect, full ? 1280 : 960);
+        const code = res.code;
+        if (code && code.binaryData && code.binaryData.length) {
+          sc.miss = 0;
+          track(code, rect, res.kx, res.ky, vw, vh);
+          onBytes(Uint8Array.from(code.binaryData), code.data);
+        } else if (!full && ++sc.miss > 5) {
+          sc.roi = null;
+          sc.miss = 0;
         }
-        ctx.drawImage(video, sx, sy, sw, sh, 0, 0, w, h);
-        const img = ctx.getImageData(0, 0, w, h);
-        const code = jsQR(img.data, w, h, {
-          inversionAttempts: "dontInvert"
-        });
-        if (code && code.binaryData && code.binaryData.length) onBytes(Uint8Array.from(code.binaryData), code.data);
       }
     } catch (e) {}
-    sc.timer = setTimeout(loop, Math.max(5, 40 - (performance.now() - t0)));
+    next();
   }
   sc.start = async () => {
     if (sc.running || sc.starting) return;
@@ -255,7 +326,11 @@ function makeScanner({video: video, box: box, zoomBox: zoomBox, isActive: isActi
     video.style.transform = "";
     box.classList.remove("on", "locked");
     sc.running = false;
+    sc.roi = null;
+    sc.miss = 0;
     clearTimeout(sc.timer);
+    if (sc.vfc) video.cancelVideoFrameCallback(sc.vfc);
+    sc.vfc = 0;
     if (sc.stream) {
       for (const t of sc.stream.getTracks()) t.stop();
       sc.stream = null;
@@ -485,7 +560,7 @@ const S = {
   e2ee: false,
   peer: null,
   file: null,
-  chunk: 250,
+  chunk: 272,
   zinfo: ""
 };
 
@@ -504,7 +579,7 @@ function saveSettings() {
 function applySettings(o) {
   if (o.fps >= .5 && o.fps <= 15) S.fps = o.fps;
   if (o.size >= 30 && o.size <= 100) S.size = o.size;
-  if ([ 250, 500, 1e3, 1500 ].includes(o.chunk)) S.chunk = o.chunk;
+  if ([ 272, 545, 1044, 1523 ].includes(o.chunk)) S.chunk = o.chunk;
 }
 
 function syncSettingsUi() {
@@ -1341,7 +1416,7 @@ function renderRecv(force) {
   if (!R.done) {
     if (!h) setText($("recv-status"), R.note || (R.cam.running ? "Looking for a QR code…" : IDLE_TEXT), R.note ? "bad" : ""); else if (!R.cam.running) setText($("recv-status"), "Paused"); else if (a.count === 0 && !a.stats.syms) setText($("recv-status"), `Header received · ${fmtSize(h.totalSize)}`, "ok"); else setText($("recv-status"), `Receiving… ${pct.toFixed(0)}%`, "ok");
   }
-  $("recv-stats").textContent = h ? (a.fountain ? `${a.stats.syms}/≈${Math.ceil(h.totalChunks * 1.2)}` : `${a.count}/${h.totalChunks}`) + (a.stats.corrupt ? ` · corrupt ${a.stats.corrupt}` : "") + (R.cam.running ? ` · ${rate.toFixed(1)} fps` : "") : "";
+  $("recv-stats").textContent = h ? (a.fountain ? `${a.stats.syms}/≈${Math.ceil(h.totalChunks * P.LIMITS.expectOverhead)}` : `${a.count}/${h.totalChunks}`) + (a.stats.corrupt ? ` · corrupt ${a.stats.corrupt}` : "") + (R.cam.running ? ` · ${rate.toFixed(1)} fps` : "") : "";
   setScanBtn();
 }
 
