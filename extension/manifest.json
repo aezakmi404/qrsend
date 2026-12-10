@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "QRsend",
-  "version": "2.0.0",
+  "version": "2.1.1",
   "description": "Send bytes between devices with QR codes.",
   "icons": {
     "16": "icons/icon-16.png",
@@ -27,7 +27,7 @@
   },
   "permissions": [],
   "content_security_policy": {
-    "extension_pages": "default-src 'self'; script-src 'self'; object-src 'none'; style-src 'self'; img-src 'self' blob: data:; connect-src 'none'; base-uri 'none'; form-action 'none'"
+    "extension_pages": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; style-src 'self'; img-src 'self' blob: data:; connect-src 'none'; base-uri 'none'; form-action 'none'"
   },
   "browser_specific_settings": {
     "gecko": {

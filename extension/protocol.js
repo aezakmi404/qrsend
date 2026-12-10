@@ -21,7 +21,8 @@ const LIMITS = {
   maxChunk: 2e3,
   minFountainBlocks: 8,
   expectOverhead: 1.1,
-  headerEvery: 16
+  headerEvery: 16,
+  lossWindow: 48
 };
 
 const MAX_TRANSPORT = LIMITS.maxTransport;
@@ -279,8 +280,32 @@ class Assembler {
       corrupt: 0,
       foreign: 0,
       dup: 0,
-      syms: 0
+      syms: 0,
+      loss: null
     };
+    this.win = {
+      first: 0,
+      min: 0,
+      max: 0,
+      cnt: 0
+    };
+  }
+  noteSymbol(n) {
+    const w = this.win;
+    if (w.cnt === 0) {
+      w.first = n;
+      w.min = w.max = 0;
+    } else {
+      const o = n - w.first | 0;
+      if (o < w.min) w.min = o;
+      if (o > w.max) w.max = o;
+    }
+    if (++w.cnt < LIMITS.lossWindow) return;
+    const span = w.max - w.min + 1;
+    w.cnt = 0;
+    if (span > LIMITS.lossWindow * 64) return;
+    const l = Math.min(1, Math.max(0, 1 - LIMITS.lossWindow / span));
+    this.stats.loss = this.stats.loss === null ? l : this.stats.loss * .6 + l * .4;
   }
   get total() {
     return this.header ? this.header.totalChunks : 0;
@@ -334,6 +359,7 @@ class Assembler {
       this.seen.add(f.n);
       this.fountain = true;
       this.stats.syms++;
+      this.noteSymbol(f.n);
       this.dec.add(f.n, f.payload);
       return this.complete ? {
         kind: "complete",

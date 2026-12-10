@@ -2,6 +2,8 @@ import * as P from "./protocol.js";
 
 import * as E from "./e2ee.js";
 
+import { createDecoder } from "./decoder.js";
+
 const $ = id => document.getElementById(id);
 
 const fmtSize = n => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : n < 1073741824 ? `${(n / 1048576).toFixed(1)} MB` : `${(n / 1073741824).toFixed(2)} GB`;
@@ -71,7 +73,10 @@ function makeScanner({video: video, box: box, zoomBox: zoomBox, isActive: isActi
     hw: null,
     roi: null,
     miss: 0,
-    vfc: 0
+    vfc: 0,
+    busy: 0,
+    peak: 0,
+    dec: null
   };
   const work = document.createElement("canvas");
   const ctx = work.getContext("2d", {
@@ -92,6 +97,7 @@ function makeScanner({video: video, box: box, zoomBox: zoomBox, isActive: isActi
     z = Math.min(sc.zmax, Math.max(1, z));
     sc.z = z;
     sc.roi = null;
+    sc.peak = 0;
     if (sc.hw) {
       video.style.transform = "";
       sc.hw.tr.applyConstraints({
@@ -193,7 +199,7 @@ function makeScanner({video: video, box: box, zoomBox: zoomBox, isActive: isActi
       sh: y1 - y0
     };
   }
-  function scan(rect, cap) {
+  async function scan(rect, cap) {
     const k = Math.min(1, cap / Math.max(rect.sw, rect.sh));
     const w = Math.round(rect.sw * k), h = Math.round(rect.sh * k);
     if (work.width !== w || work.height !== h) {
@@ -203,17 +209,14 @@ function makeScanner({video: video, box: box, zoomBox: zoomBox, isActive: isActi
     ctx.drawImage(video, rect.sx, rect.sy, rect.sw, rect.sh, 0, 0, w, h);
     const img = ctx.getImageData(0, 0, w, h);
     return {
-      code: jsQR(img.data, w, h, {
-        inversionAttempts: "dontInvert"
-      }),
+      codes: await sc.dec.decode(img),
       kx: w / rect.sw,
       ky: h / rect.sh
     };
   }
-  function track(code, rect, kx, ky, vw, vh) {
-    const loc = code.location;
+  function track(codes, rect, kx, ky, vw, vh) {
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-    for (const c of [ loc.topLeftCorner, loc.topRightCorner, loc.bottomRightCorner, loc.bottomLeftCorner ]) {
+    for (const code of codes) for (const c of code.corners) {
       const x = rect.sx + c.x / kx, y = rect.sy + c.y / ky;
       if (x < x0) x0 = x;
       if (x > x1) x1 = x;
@@ -243,8 +246,10 @@ function makeScanner({video: video, box: box, zoomBox: zoomBox, isActive: isActi
     if (hasVfc) sc.vfc = video.requestVideoFrameCallback(go);
     sc.timer = setTimeout(go, hasVfc ? 250 : 30);
   }
-  function loop() {
-    if (!sc.running) return;
+  async function loop() {
+    if (!sc.running || sc.busy === sc.gen) return;
+    const gen = sc.gen;
+    sc.busy = gen;
     try {
       if (video.readyState >= 2 && video.videoWidth) {
         const vw = video.videoWidth, vh = video.videoHeight;
@@ -261,19 +266,25 @@ function makeScanner({video: video, box: box, zoomBox: zoomBox, isActive: isActi
         }
         const rect = roiRect(base) || base;
         const full = rect === base;
-        const res = scan(rect, full ? 1280 : 960);
-        const code = res.code;
-        if (code && code.binaryData && code.binaryData.length) {
+        const res = await scan(rect, full ? 1280 : 960);
+        if (gen !== sc.gen || !sc.running) return;
+        if (res.codes.length) {
           sc.miss = 0;
-          track(code, rect, res.kx, res.ky, vw, vh);
-          onBytes(Uint8Array.from(code.binaryData), code.data);
+          if (res.codes.length >= sc.peak || !sc.roi) {
+            sc.peak = res.codes.length;
+            track(res.codes, rect, res.kx, res.ky, vw, vh);
+          }
+          for (const code of res.codes) onBytes(code.bytes, code.text);
         } else if (!full && ++sc.miss > 5) {
           sc.roi = null;
+          sc.peak = 0;
           sc.miss = 0;
         }
       }
-    } catch (e) {}
-    next();
+    } catch (e) {} finally {
+      if (sc.busy === gen) sc.busy = 0;
+    }
+    if (gen === sc.gen) next();
   }
   sc.start = async () => {
     if (sc.running || sc.starting) return;
@@ -282,6 +293,7 @@ function makeScanner({video: video, box: box, zoomBox: zoomBox, isActive: isActi
     try {
       onError("");
       if (!navigator.mediaDevices?.getUserMedia) return onError("Camera is not available.");
+      const decoding = createDecoder();
       let stream;
       try {
         stream = await navigator.mediaDevices.getUserMedia({
@@ -311,6 +323,13 @@ function makeScanner({video: video, box: box, zoomBox: zoomBox, isActive: isActi
         await video.play();
       } catch {}
       await controls();
+      sc.dec = await decoding;
+      if (gen !== sc.gen || !isActive()) {
+        for (const t of stream.getTracks()) t.stop();
+        if (sc.stream === stream) sc.stream = null;
+        video.srcObject = null;
+        return;
+      }
       sc.running = true;
       box.classList.add("on");
       onChange();
@@ -327,6 +346,7 @@ function makeScanner({video: video, box: box, zoomBox: zoomBox, isActive: isActi
     box.classList.remove("on", "locked");
     sc.running = false;
     sc.roi = null;
+    sc.peak = 0;
     sc.miss = 0;
     clearTimeout(sc.timer);
     if (sc.vfc) video.cancelVideoFrameCallback(sc.vfc);
@@ -451,7 +471,21 @@ $("adv-close").onclick = closeAdv;
 
 function markChunk() {
   for (const b of $("opt-chunk").children) b.setAttribute("aria-checked", String(+b.dataset.v === S.chunk));
+  for (const b of $("opt-lanes").children) b.setAttribute("aria-checked", String(+b.dataset.v === S.lanes));
 }
+
+$("opt-lanes").onclick = e => {
+  const b = e.target.closest("button[data-v]");
+  if (!b) return;
+  S.lanes = +b.dataset.v;
+  markChunk();
+  saveSettings();
+  if (S.file) setFile(S.file);
+  if (S.session) {
+    S.slot = Math.min(S.slot, S.session.slotCount - 1);
+    renderSlot();
+  }
+};
 
 $("opt-chunk").onclick = e => {
   const b = e.target.closest("button[data-v]");
@@ -474,10 +508,7 @@ $("e2ee").onchange = async e => {
   if (which === "send") sendSetE2ee(on); else if (which === "recv") await recvSetE2ee(on);
 };
 
-let qrCache = {
-  key: null,
-  qr: null
-};
+const qrMap = new Map;
 
 const verCache = new Map;
 
@@ -494,33 +525,57 @@ function qrVersion(len) {
 }
 
 function getQR(key, bytes, maxLen) {
-  if (qrCache.key !== key) {
-    let s = "";
-    for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
-    const qr = qrcode(qrVersion(Math.max(maxLen || 0, bytes.length)), "M");
-    qr.addData(s, "Byte");
+  let qr = qrMap.get(key);
+  if (!qr) {
+    let str = "";
+    for (let i = 0; i < bytes.length; i++) str += String.fromCharCode(bytes[i]);
+    qr = qrcode(qrVersion(Math.max(maxLen || 0, bytes.length)), "M");
+    qr.addData(str, "Byte");
     qr.make();
-    qrCache = {
-      key: key,
-      qr: qr
-    };
+    if (qrMap.size >= 24) qrMap.delete(qrMap.keys().next().value);
+    qrMap.set(key, qr);
   }
-  return qrCache.qr;
+  return qr;
+}
+
+function drawQRs(canvas, qrs, cssPx) {
+  const cols = qrs.length > 1 ? 2 : 1, rows = Math.ceil(qrs.length / cols);
+  const n = qrs[0].getModuleCount(), quiet = 4, total = n + quiet * 2;
+  const dpr = window.devicePixelRatio || 1;
+  const dev = Math.max(total * 2, Math.floor(cssPx * dpr / cols));
+  const px = Math.max(2, Math.floor(dev / total));
+  const cell = px * total, w = cell * cols, h = cell * rows;
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+    canvas.style.width = w / dpr + "px";
+    canvas.style.height = h / dpr + "px";
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = "#000";
+  for (let i = 0; i < qrs.length; i++) {
+    const qr = qrs[i];
+    const ox = i % cols * cell + quiet * px, oy = Math.floor(i / cols) * cell + quiet * px;
+    for (let r = 0; r < n; r++) {
+      let c = 0;
+      while (c < n) {
+        if (!qr.isDark(r, c)) {
+          c++;
+          continue;
+        }
+        let e = c + 1;
+        while (e < n && qr.isDark(r, e)) e++;
+        ctx.fillRect(ox + c * px, oy + r * px, (e - c) * px, px);
+        c = e;
+      }
+    }
+  }
 }
 
 function drawQR(canvas, qr, cssPx) {
-  const n = qr.getModuleCount(), quiet = 4, total = n + quiet * 2;
-  const dpr = window.devicePixelRatio || 1;
-  const dev = Math.max(total * 2, Math.floor(cssPx * dpr));
-  const px = Math.max(2, Math.floor(dev / total));
-  canvas.width = canvas.height = dev;
-  canvas.style.width = canvas.style.height = dev / dpr + "px";
-  const off = Math.floor((dev - px * total) / 2);
-  const ctx = canvas.getContext("2d");
-  ctx.fillStyle = "#fff";
-  ctx.fillRect(0, 0, dev, dev);
-  ctx.fillStyle = "#000";
-  for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (qr.isDark(r, c)) ctx.fillRect(off + (c + quiet) * px, off + (r + quiet) * px, px, px);
+  drawQRs(canvas, [ qr ], cssPx);
 }
 
 async function wake(on) {
@@ -554,6 +609,8 @@ const S = {
   timer: null,
   wake: null,
   fps: 5,
+  lanes: 1,
+  due: 0,
   size: 85,
   busy: false,
   step: "compose",
@@ -571,15 +628,17 @@ function saveSettings() {
     localStorage.setItem(KEY, JSON.stringify({
       fps: S.fps,
       size: S.size,
-      chunk: S.chunk
+      chunk: S.chunk,
+      lanes: S.lanes
     }));
   } catch {}
 }
 
 function applySettings(o) {
-  if (o.fps >= .5 && o.fps <= 15) S.fps = o.fps;
+  if (o.fps >= .5 && o.fps <= 30) S.fps = o.fps;
   if (o.size >= 30 && o.size <= 100) S.size = o.size;
   if ([ 272, 545, 1044, 1523 ].includes(o.chunk)) S.chunk = o.chunk;
+  if ([ 1, 2, 4 ].includes(o.lanes)) S.lanes = o.lanes;
 }
 
 function syncSettingsUi() {
@@ -642,7 +701,7 @@ function setFile(f) {
   if (f) {
     $("file-name").textContent = P.sanitizeFileName(f.name);
     const frames = Math.ceil(f.size / S.chunk);
-    $("file-meta").textContent = `${fmtSize(f.size)} · ${frames.toLocaleString("en-US")} frames · ≈ ${fmtTime(frames / S.fps)}`;
+    $("file-meta").textContent = `${fmtSize(f.size)} · ${frames.toLocaleString("en-US")} frames · ≈ ${fmtTime(frames / (S.fps * S.lanes))}`;
   }
   showErr($("send-err"), "");
   updateCounter();
@@ -716,10 +775,7 @@ function wipeSend() {
   S.slot = 0;
   S.loops = 0;
   S.zinfo = "";
-  qrCache = {
-    key: null,
-    qr: null
-  };
+  qrMap.clear();
   const c = $("qr");
   c.getContext("2d").clearRect(0, 0, c.width, c.height);
   $("msg").value = "";
@@ -838,33 +894,76 @@ function buildSession() {
   requestAnimationFrame(renderSlot);
 }
 
+function laneCount() {
+  return S.session ? Math.max(1, Math.min(S.lanes, S.session.slotCount)) : 1;
+}
+
+function lanePlan(slot, loops) {
+  const ses = S.session, out = [];
+  let sl = slot, lp = loops;
+  for (let i = 0; i < laneCount(); i++) {
+    out.push({
+      slot: sl,
+      lap: lp,
+      f: ses.frameAtSlot(sl, lp)
+    });
+    if (++sl >= ses.slotCount) {
+      sl = 0;
+      lp++;
+    }
+  }
+  return {
+    items: out,
+    slot: sl,
+    loops: lp
+  };
+}
+
+function planQRs(plan) {
+  const ses = S.session;
+  return plan.items.map(it => getQR(ses.sid + ":" + ses.salt + ":" + it.lap + ":" + it.slot, it.f.bytes, ses.maxFrameLen));
+}
+
 function renderSlot() {
   const ses = S.session;
   if (!ses || !$("stage").clientWidth) return;
-  const f = ses.frameAtSlot(S.slot, S.loops);
+  const plan = lanePlan(S.slot, S.loops);
+  const f = plan.items[0].f;
   try {
-    drawQR($("qr"), getQR(ses.sid + ":" + ses.salt + ":" + S.loops + ":" + S.slot, f.bytes, ses.maxFrameLen), qrTarget());
+    drawQRs($("qr"), planQRs(plan), qrTarget());
   } catch (e) {
     senderStop();
     showErr($("send-err"), "Could not build the QR code: " + (e?.message || e));
     return;
   }
   const started = S.playing || S.slot > 0 || S.loops > 0;
-  const pct = S.slot / ses.slotCount * 100, cycle = fmtTime(ses.slotCount / S.fps);
+  const pct = S.slot / ses.slotCount * 100, cycle = fmtTime(ses.slotCount / (S.fps * plan.items.length));
   $("send-meter").classList.toggle("off", !started);
   $("send-bar").style.width = pct.toFixed(1) + "%";
   $("send-stats").textContent = started ? `${f.kind === "header" ? "Header" : `${f.index + 1}/${ses.totalChunks}`} · lap ${S.loops + 1} · ≈ ${cycle}` : `${ses.totalChunks} frames · ≈ ${cycle}${S.zinfo}`;
+  return plan;
+}
+
+function armTick(first) {
+  clearTimeout(S.timer);
+  const iv = 1e3 / S.fps, now = performance.now();
+  S.due = first ? now + iv : S.due + iv;
+  if (S.due < now - iv) S.due = now;
+  S.timer = setTimeout(tick, Math.max(0, S.due - now));
 }
 
 function tick() {
   if (!S.playing) return;
-  S.slot++;
-  if (S.slot >= S.session.slotCount) {
-    S.slot = 0;
-    S.loops++;
+  const next = lanePlan(S.slot, S.loops);
+  S.slot = next.slot;
+  S.loops = next.loops;
+  const plan = renderSlot();
+  if (plan && S.playing) {
+    try {
+      planQRs(lanePlan(S.slot, S.loops));
+    } catch {}
   }
-  renderSlot();
-  S.timer = setTimeout(tick, 1e3 / S.fps);
+  if (S.playing) armTick(false);
 }
 
 $("play").onclick = () => {
@@ -874,7 +973,7 @@ $("play").onclick = () => {
     wake(true);
     updatePlayBtn();
     setText($("send-status"), "Sending", "ok");
-    S.timer = setTimeout(tick, 1e3 / S.fps);
+    armTick(true);
   }
 };
 
@@ -893,13 +992,10 @@ const onFps = e => {
   S.fps = parseFloat(e.target.value);
   syncSettingsUi();
   saveSettings();
-  if (S.playing) {
-    clearTimeout(S.timer);
-    S.timer = setTimeout(tick, 1e3 / S.fps);
-  }
+  if (S.playing) armTick(true);
   if (K.timer) {
     clearTimeout(K.timer);
-    K.timer = setTimeout(keyStep, 1e3 / S.fps);
+    K.timer = setTimeout(keyStep, 1e3 / Math.min(S.fps, 10));
   }
   if (S.file) setFile(S.file);
   renderSlot();
@@ -1122,7 +1218,7 @@ function keyStep() {
   if (!K.session) return;
   keyDraw();
   K.slot = (K.slot + 1) % K.session.slotCount;
-  K.timer = setTimeout(keyStep, 1e3 / S.fps);
+  K.timer = setTimeout(keyStep, 1e3 / Math.min(S.fps, 10));
 }
 
 function stopKeyLoop() {
@@ -1414,9 +1510,10 @@ function renderRecv(force) {
     return;
   }
   if (!R.done) {
-    if (!h) setText($("recv-status"), R.note || (R.cam.running ? "Looking for a QR code…" : IDLE_TEXT), R.note ? "bad" : ""); else if (!R.cam.running) setText($("recv-status"), "Paused"); else if (a.count === 0 && !a.stats.syms) setText($("recv-status"), `Header received · ${fmtSize(h.totalSize)}`, "ok"); else setText($("recv-status"), `Receiving… ${pct.toFixed(0)}%`, "ok");
+    if (!h) setText($("recv-status"), R.note || (R.cam.running ? "Looking for a QR code…" : IDLE_TEXT), R.note ? "bad" : ""); else if (!R.cam.running) setText($("recv-status"), "Paused"); else if (a.count === 0 && !a.stats.syms) setText($("recv-status"), `Header received · ${fmtSize(h.totalSize)}`, "ok"); else if (a.fountain && a.stats.loss > .45) setText($("recv-status"), `Receiving… ${pct.toFixed(0)}% · too fast, lower the speed`); else setText($("recv-status"), `Receiving… ${pct.toFixed(0)}%`, "ok");
   }
-  $("recv-stats").textContent = h ? (a.fountain ? `${a.stats.syms}/≈${Math.ceil(h.totalChunks * P.LIMITS.expectOverhead)}` : `${a.count}/${h.totalChunks}`) + (a.stats.corrupt ? ` · corrupt ${a.stats.corrupt}` : "") + (R.cam.running ? ` · ${rate.toFixed(1)} fps` : "") : "";
+  const loss = R.cam.running && a.fountain ? a.stats.loss : null;
+  $("recv-stats").textContent = h ? (a.fountain ? `${a.stats.syms}/≈${Math.ceil(h.totalChunks * P.LIMITS.expectOverhead)}` : `${a.count}/${h.totalChunks}`) + (a.stats.corrupt ? ` · corrupt ${a.stats.corrupt}` : "") + (R.cam.running ? ` · ${rate.toFixed(1)}/s` : "") + (loss !== null ? ` · missed ${Math.round(loss * 100)}%` : "") : "";
   setScanBtn();
 }
 

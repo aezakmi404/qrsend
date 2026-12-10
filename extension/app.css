@@ -1043,3 +1043,7 @@ body.adv-open .screen {
     width: 440px;
   }
 }
+
+#opt-lanes {
+  grid-template-columns: repeat(3, 1fr);
+}
