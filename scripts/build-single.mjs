@@ -34,7 +34,7 @@ for (const t of [guard, css, qr, jsqr, app]) {
 const icon = readFileSync(join(ext, "icons", "icon-32.png")).toString("base64");
 const csp = [
   "default-src 'none'",
-  "script-src " + [guard, qr, jsqr, app].map(sri).join(" "),
+  "script-src 'wasm-unsafe-eval' " + [guard, qr, jsqr, app].map(sri).join(" "),
   "style-src " + sri(css),
   "img-src data: blob:",
   "connect-src 'none'",
