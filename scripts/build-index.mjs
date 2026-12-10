@@ -4,7 +4,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const src = readFileSync(join(root, "extension", "app.html"), "utf8").replace(/\r\n?/g, "\n");
+const version = JSON.parse(readFileSync(join(root, "extension", "manifest.json"), "utf8")).version;
+const src = readFileSync(join(root, "extension", "app.html"), "utf8").replace(/\r\n?/g, "\n").replace(/(<span id="ver">)[^<]*/, `$1v${version}`);
 
 const guard = 'if(window.top!==window.self){window.stop();document.documentElement.textContent=""}addEventListener("pageshow",function(e){if(e.persisted)location.reload()})';
 const hash = createHash("sha256").update(guard, "utf8").digest("base64");

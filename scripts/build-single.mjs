@@ -54,7 +54,7 @@ const head = `<meta charset="utf-8">
 <script>${guard}</script>
 `;
 
-let html = text("app.html");
+let html = text("app.html").replace(/(<span id="ver">)[^<]*/, `$1v${version}`);
 const a = html.indexOf('<meta charset="utf-8">');
 const b = html.indexOf("</head>");
 const tail = html.match(/<script src="lib\/qrcode\.js"><\/script>[\s\S]*?<\/body>/);
