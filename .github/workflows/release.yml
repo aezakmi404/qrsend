@@ -1,0 +1,32 @@
+name: release-html
+on:
+  release:
+    types: [published]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: sh scripts/verify.sh
+      - run: npm ci --ignore-scripts
+        working-directory: vendor-src
+      - run: node scripts/build-single.mjs "${TAG#v}"
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+      - run: |
+          file="dist/QRsend-${TAG#v}.html"
+          sum=$(sha256sum "$file" | cut -d' ' -f1)
+          body=$(gh release view "$TAG" --json body -q .body)
+          gh release upload "$TAG" "$file" --clobber
+          case "$body" in
+            *"SHA-256:"*) ;;
+            *) gh release edit "$TAG" --notes "$body"$'\n\n'"SHA-256: $sum" ;;
+          esac
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          GH_TOKEN: ${{ github.token }}
