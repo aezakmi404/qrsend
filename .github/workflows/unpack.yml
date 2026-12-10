@@ -1,0 +1,24 @@
+name: unpack
+on:
+  workflow_dispatch:
+  push:
+    paths: ['qrsend.zip']
+permissions:
+  contents: write
+jobs:
+  unpack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - run: |
+          unzip -q qrsend.zip
+          rm qrsend.zip
+          cp -a qrsend/. .
+          rm -rf qrsend
+          git config user.name "aezakmi404"
+          git config user.email "aezakmi404@users.noreply.github.com"
+          git add -A
+          git commit -m "add project files"
+          git push
