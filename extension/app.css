@@ -421,6 +421,20 @@ textarea {
   height: fit-content;
   padding: 14px;
 }
+.stage.zoomed {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  min-height: 0;
+  background: var(--bg);
+  cursor: zoom-out;
+}
+.plate.fit {
+  cursor: zoom-in;
+}
+.zoomed .plate.fit {
+  cursor: zoom-out;
+}
 #qr,
 #kqr {
   display: block;

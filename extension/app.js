@@ -543,13 +543,27 @@ function getQR(key, bytes, maxLen) {
   return qr;
 }
 
-function drawQRs(canvas, qrs, cssPx) {
-  const cols = qrs.length > 1 ? 2 : 1, rows = Math.ceil(qrs.length / cols);
+function drawQRs(canvas, qrs, box) {
+  const area = typeof box === "number" ? {
+    w: box,
+    h: box
+  } : box;
   const n = qrs[0].getModuleCount(), quiet = 4, total = n + quiet * 2;
   const dpr = window.devicePixelRatio || 1;
-  const dev = Math.max(total * 2, Math.floor(cssPx * dpr / cols));
-  const px = Math.max(2, Math.floor(dev / total));
-  const cell = px * total, w = cell * cols, h = cell * rows;
+  let cols = 1, rows = qrs.length, best = 0;
+  for (let c = qrs.length; c >= 1; c--) {
+    if (qrs.length % c) continue;
+    const rr = qrs.length / c;
+    const fit = Math.min(area.w / (c * total), area.h / (rr * total));
+    if (fit > best * 1.0001) {
+      best = fit;
+      cols = c;
+      rows = rr;
+    }
+  }
+  const cell = Math.max(1, Math.min(area.w * dpr / (cols * total), area.h * dpr / (rows * total)));
+  const edge = k => Math.round(k * cell);
+  const w = edge(cols * total), h = edge(rows * total);
   if (canvas.width !== w || canvas.height !== h) {
     canvas.width = w;
     canvas.height = h;
@@ -562,8 +576,9 @@ function drawQRs(canvas, qrs, cssPx) {
   ctx.fillStyle = "#000";
   for (let i = 0; i < qrs.length; i++) {
     const qr = qrs[i];
-    const ox = i % cols * cell + quiet * px, oy = Math.floor(i / cols) * cell + quiet * px;
+    const bx = i % cols * total + quiet, by = Math.floor(i / cols) * total + quiet;
     for (let r = 0; r < n; r++) {
+      const y0 = edge(by + r), y1 = edge(by + r + 1);
       let c = 0;
       while (c < n) {
         if (!qr.isDark(r, c)) {
@@ -572,15 +587,17 @@ function drawQRs(canvas, qrs, cssPx) {
         }
         let e = c + 1;
         while (e < n && qr.isDark(r, e)) e++;
-        ctx.fillRect(ox + c * px, oy + r * px, (e - c) * px, px);
+        const x0 = edge(bx + c);
+        ctx.fillRect(x0, y0, edge(bx + e) - x0, y1 - y0);
         c = e;
       }
     }
   }
+  return cell;
 }
 
-function drawQR(canvas, qr, cssPx) {
-  drawQRs(canvas, [ qr ], cssPx);
+function drawQR(canvas, qr, box) {
+  return drawQRs(canvas, [ qr ], box);
 }
 
 async function wake(on) {
@@ -669,9 +686,42 @@ observeStage($("stage"), () => {
 
 observeStage($("kstage"));
 
-function qrTarget() {
-  return Math.max(96, Math.floor((stageSide($("stage")) - 28) * S.size / 100));
+function makeZoomable(stage) {
+  const plate = stage.querySelector(".plate");
+  plate.title = "Click to enlarge";
+  plate.tabIndex = 0;
+  plate.setAttribute("role", "button");
+  const toggle = () => stage.classList.toggle("zoomed");
+  stage.addEventListener("click", e => {
+    if (stage.classList.contains("zoomed") || e.target.closest(".plate")) toggle();
+  });
+  plate.addEventListener("keydown", e => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      toggle();
+    }
+  });
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape" && stage.classList.contains("zoomed")) stage.classList.remove("zoomed");
+  });
+  new ResizeObserver(() => {
+    if (!stage.getClientRects().length) stage.classList.remove("zoomed");
+  }).observe(stage);
 }
+
+makeZoomable($("stage"));
+
+makeZoomable($("rkstage"));
+
+function qrBox(stage) {
+  const k = stage.classList.contains("zoomed") ? 1 : S.size / 100;
+  return {
+    w: Math.max(96, Math.floor((stage.clientWidth - 28) * k)),
+    h: Math.max(96, Math.floor((stage.clientHeight - 28) * k))
+  };
+}
+
+const TOO_SMALL = " · too small to scan: raise Size, or use fewer lanes / a smaller chunk";
 
 function updateCounter() {
   const n = Array.from($("msg").value).length;
@@ -934,8 +984,9 @@ function renderSlot() {
   if (!ses || !$("stage").clientWidth) return;
   const plan = lanePlan(S.slot, S.loops);
   const f = plan.items[0].f;
+  let cell = 99;
   try {
-    drawQRs($("qr"), planQRs(plan), qrTarget());
+    cell = drawQRs($("qr"), planQRs(plan), qrBox($("stage")));
   } catch (e) {
     senderStop();
     showErr($("send-err"), "Could not build the QR code: " + (e?.message || e));
@@ -945,7 +996,7 @@ function renderSlot() {
   const pct = S.slot / ses.slotCount * 100, cycle = fmtTime(ses.slotCount / (S.fps * plan.items.length));
   $("send-meter").classList.toggle("off", !started);
   $("send-bar").style.width = pct.toFixed(1) + "%";
-  $("send-stats").textContent = started ? `${f.kind === "header" ? "Header" : `${f.index + 1}/${ses.totalChunks}`} · lap ${S.loops + 1} · ≈ ${cycle}` : `${ses.totalChunks} frames · ≈ ${cycle}${S.zinfo}`;
+  $("send-stats").textContent = started ? `${f.kind === "header" ? "Header" : `${f.index + 1}/${ses.totalChunks}`} · lap ${S.loops + 1} · ≈ ${cycle}` : `${ses.totalChunks} frames · ≈ ${cycle}${S.zinfo}` + (cell < 2 ? TOO_SMALL : "");
   return plan;
 }
 
@@ -1207,9 +1258,8 @@ const K = {
 function keyDraw() {
   if (!K.session || !$("rkstage").clientWidth) return;
   const f = K.session.frameAtSlot(K.slot);
-  const side = Math.max(96, Math.floor((stageSide($("rkstage")) - 28) * S.size / 100));
   try {
-    drawQR($("kqr"), getQR("k" + K.session.sid + ":" + K.slot, f.bytes, K.session.maxFrameLen), side);
+    drawQR($("kqr"), getQR("k" + K.session.sid + ":" + K.slot, f.bytes, K.session.maxFrameLen), qrBox($("rkstage")));
   } catch {}
 }
 
