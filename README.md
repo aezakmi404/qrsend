@@ -6,7 +6,7 @@
 
 Nothing leaves your screen except light.
 
-[Use in browser](https://aezakmi404.github.io/qrsend/) · [Firefox (coming soon)](https://www.mozilla.org/firefox/)
+[Use in browser](steroideed.github.io/qrsend/) · [Firefox (coming soon)](https://www.mozilla.org/firefox/)
 
 [Privacy](#privacy)
 
