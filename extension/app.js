@@ -659,7 +659,7 @@ function saveSettings() {
 function applySettings(o) {
   if (o.fps >= .5 && o.fps <= 30) S.fps = o.fps;
   if (o.size >= 30 && o.size <= 100) S.size = o.size;
-  if ([ 272, 545, 1044, 1523 ].includes(o.chunk)) S.chunk = o.chunk;
+  if ([ 47, 91, 165, 272, 545, 1044, 1523 ].includes(o.chunk)) S.chunk = o.chunk;
   if ([ 1, 2, 4 ].includes(o.lanes)) S.lanes = o.lanes;
 }
 
@@ -1369,7 +1369,7 @@ async function recvNewKey() {
   destroyKey();
   try {
     R.key = await E.EphemeralKey.create(() => recvKeyExpired());
-    K.session = new P.SenderSession(R.key.pk, await P.sha256(R.key.pk), CHUNK, {
+    K.session = new P.SenderSession(R.key.pk, await P.sha256(R.key.pk), Math.min(CHUNK, S.chunk), {
       mode: P.MODE.KEY
     });
   } catch (e) {

@@ -17,7 +17,7 @@ const ID_LEN = 8;
 const LIMITS = {
   maxTransport: 4294967295,
   maxKeyCard: 4096,
-  minChunk: 64,
+  minChunk: 47,
   maxChunk: 2e3,
   minFountainBlocks: 8,
   expectOverhead: 1.1,

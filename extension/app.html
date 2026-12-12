@@ -188,8 +188,11 @@
       <div class="group-title">Transfer</div>
       <div class="card">
         <div class="row stack-row">
-          <span class="txt"><b>Frame size</b><small>Bytes per QR frame. Larger frames are faster but need a better camera.</small></span>
+          <span class="txt"><b>Frame size</b><small>Bytes per QR frame. Smaller frames give bigger, simpler QR codes that weak or unfocused cameras can read, but transfer is slower.</small></span>
           <div class="seg" id="opt-chunk" role="radiogroup" aria-label="Frame size">
+            <button type="button" role="radio" data-v="47"><b>47</b><small>×0.17</small></button>
+            <button type="button" role="radio" data-v="91"><b>91</b><small>×0.33</small></button>
+            <button type="button" role="radio" data-v="165"><b>165</b><small>×0.6</small></button>
             <button type="button" role="radio" data-v="272"><b>272</b><small>×1</small></button>
             <button type="button" role="radio" data-v="545"><b>545</b><small>×2</small></button>
             <button type="button" role="radio" data-v="1044"><b>1044</b><small>×4</small></button>
